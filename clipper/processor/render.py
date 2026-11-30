@@ -1,4 +1,5 @@
-"""1080x1920 vertical render: layout + word-highlight karaoke captions + 3.5 s hook banner, one ffmpeg pass."""
+"""1080x1920 vertical render: layout + word-pop karaoke captions + animated hook, punch-in zooms, progress bar
+and end call-to-action, one ffmpeg pass. Attention effects are on by default; see EFFECTS."""
 from __future__ import annotations
 
 import logging
@@ -6,13 +7,17 @@ import os
 from pathlib import Path
 
 from ..config import FONTS_DIR, ROOT
-from ..media import FFMPEG, probe, run
+from ..media import FFMPEG, loudness_per_second, probe, run
 
 log = logging.getLogger("render")
 
 OW, OH = 1080, 1920
 TOP_H = 672  # facecam band (35%)
 _whisper = {}
+
+# per-profile override: {"effects": {"progress_bar": false, "cta": "Follow for more", ...}}
+EFFECTS = {"hook_pop": True, "word_pop": True, "progress_bar": True, "bar_color": "FFD400",
+           "punch_ins": 2, "cta": "", "cta_seconds": 2.2}
 
 
 def transcribe(path: Path, model_size: str = "small", language: str | None = None) -> tuple[list[dict], str]:
@@ -43,7 +48,8 @@ def _esc(t: str) -> str:
     return t.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float) -> str:
+def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float, fx: dict | None = None) -> str:
+    fx = {**EFFECTS, **(fx or {})}
     pri, hi, out = cap["primary_color"], cap["highlight_color"], cap["outline_color"]
     wpl = int(cap.get("words_per_line", 3))
     rtl = any("֐" <= ch <= "ࣿ" for w in words[:20] for ch in w["word"])  # Arabic/Hebrew/Persian
@@ -56,13 +62,18 @@ def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float
         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Caption,{cap['font']},{cap['font_size']},{pri},{hi},{out},&H96000000,-1,0,0,0,100,100,{spacing},0,1,7,3,2,70,70,{cap['margin_v']},1",
         # BorderStyle 3 = opaque box: black text on a white pill
-        f"Style: Hook,{hk['font']},{hk['font_size']},&H00101010,&H00101010,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,22,0,8,90,90,{hk['margin_v']},1",
+        f"Style: Hook,{hk['font']},{hk['font_size']},&H00101010,&H00101010,{hk.get('box_color', '&H0000D4FF')},&H00FFFFFF,-1,0,0,0,100,100,0,0,3,22,0,8,90,90,{hk['margin_v']},-1",
+        f"Style: Cta,{hk['font']},60,&H00101010,&H00101010,&H0000D4FF,&H0000D4FF,-1,0,0,0,100,100,0,0,3,20,0,2,90,90,330,-1",
         "Style: Brand,Arial,46,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,4,0,0,0,1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     if hook:
         end = min(float(hk.get("seconds", 3.5)), duration)
-        lines.append(f"Dialogue: 1,{_ts(0)},{_ts(end)},Hook,,0,0,0,,{{\\fad(120,200)}}{_esc(hook.upper())}")
+        pop = r"\fscx60\fscy60\t(0,140,\fscx110\fscy110)\t(140,240,\fscx100\fscy100)" if fx["hook_pop"] else ""
+        lines.append(f"Dialogue: 1,{_ts(0)},{_ts(end)},Hook,,0,0,0,,{{\\fad(60,200){pop}}}{_esc(hook.upper())}")
+    if fx["cta"] and duration > 8:
+        lines.append(f"Dialogue: 2,{_ts(duration - float(fx['cta_seconds']))},{_ts(duration + 1)},Cta,,0,0,0,,"
+                     f"{{\\fad(150,0)}}{_esc(fx['cta'])}")
     for i in range(0, len(words), wpl):
         chunk = words[i : i + wpl]
         for j, w in enumerate(chunk):
@@ -72,7 +83,8 @@ def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float
             toks = []
             for k, ww in enumerate(chunk):
                 t = _esc(ww["word"].upper())
-                toks.append(f"{{\\c{hi}\\fscx112\\fscy112}}{t}{{\\c{pri}\\fscx100\\fscy100}}" if k == j else t)
+                grow = r"\t(0,80,\fscx122\fscy122)\t(80,170,\fscx112\fscy112)" if fx["word_pop"] else r"\fscx112\fscy112"
+                toks.append(f"{{\\c{hi}{grow}}}{t}{{\\c{pri}\\fscx100\\fscy100}}" if k == j else t)
             if rtl:  # colour tags split the line into runs that libass lays out left-to-right: flip them so
                 toks.reverse()  # the first Arabic word sits on the right and the highlight moves right-to-left
             lines.append(f"Dialogue: 0,{_ts(start)},{_ts(max(end, start + 0.05))},Caption,,0,0,0,,{' '.join(toks)}")
@@ -125,19 +137,41 @@ def _pan_expr(track: list[tuple[float, float]], W: int, w: int, fallback_cx: flo
     return f"clip({expr}\\,0\\,{W - w})"
 
 
-def _zoom(w: int, h: int, payoff: float | None) -> str:
-    """Quick 12% punch-in around the payoff second, then back out."""
-    if payoff is None or payoff < 0:
+def loud_peaks(db, count: int, taken: list[float], min_gap: float = 6.0) -> list[float]:
+    """Seconds where the audio jumps well above the clip's normal level (shouts, laughs, crashes)."""
+    if count <= 0 or len(db) < 10:
+        return []
+    ordered = sorted(float(x) for x in db)
+    floor = ordered[len(ordered) // 2] + 4.0  # at least 4 dB above the median
+    picks: list[float] = []
+    for sec in sorted(range(3, len(db) - 2), key=lambda i: -db[i]):
+        if len(picks) >= count or db[sec] < floor:
+            break
+        if all(abs(sec - t) >= min_gap for t in picks + taken):
+            picks.append(float(sec))
+    return picks
+
+
+def _zoom(w: int, h: int, moments: float | list[float] | None) -> str:
+    """Quick 12% punch-in around each moment, then back out."""
+    if moments is None:
         return ""
-    p0, p1 = max(0.0, payoff - 0.25), payoff + 1.6
+    moments = [moments] if isinstance(moments, (int, float)) else moments
+    waves = [f"clip((t-{max(0.0, m - 0.25):.2f})/0.25\\,0\\,1)*clip(({m + 1.6:.2f}-t)/0.3\\,0\\,1)"
+             for m in moments if m >= 0]
+    if not waves:
+        return ""
+    level = waves[0]
+    for wave in waves[1:]:
+        level = f"max({level}\\,{wave})"
     # scale up per frame, then crop back to size around the centre. (zoompan repeated frames here: a 2 s freeze)
-    z = f"(1+0.12*clip((t-{p0:.2f})/0.25\\,0\\,1)*clip(({p1:.2f}-t)/0.3\\,0\\,1))"
+    z = f"(1+0.12*{level})"
     return (f",scale=w='2*trunc({w}*{z}/2)':h='2*trunc({h}*{z}/2)':eval=frame:flags=bicubic,"
             f"crop={w}:{h}:'(iw-{w})/2':'(ih-{h})/2'")
 
 
 def layout_filter(W: int, H: int, mode: str, facecam: list[int] | None, center_x: int | None,
-                  track: list[tuple[float, float]] | None = None, payoff: float | None = None) -> str:
+                  track: list[tuple[float, float]] | None = None, payoff: float | list[float] | None = None) -> str:
     cx = (center_x if center_x is not None else 500) / 1000 * W
     track = track or []
     if mode == "stacked_facecam" and facecam and len(facecam) == 4:
@@ -193,7 +227,8 @@ def render_vertical(src: Path, out: Path, workdir: Path, words: list[dict], hook
     hk = dict(profile["hook_style"])
     if mode == "stacked_facecam":
         hk["margin_v"] = TOP_H - hk.get("font_size", 64) // 2 - 22  # sit on the seam, never cover the face
-    ass.write_text(build_ass(words, hook, profile["caption_style"], hk, info["duration"]), encoding="utf-8")
+    fx = {**EFFECTS, **(profile.get("effects") or {})}
+    ass.write_text(build_ass(words, hook, profile["caption_style"], hk, info["duration"], fx), encoding="utf-8")
     # libass paths: relative to ROOT with forward slashes (avoids Windows drive-letter escaping)
     rel_ass = os.path.relpath(ass, ROOT).replace("\\", "/")
     rel_fonts = os.path.relpath(FONTS_DIR, ROOT).replace("\\", "/")
@@ -202,8 +237,11 @@ def render_vertical(src: Path, out: Path, workdir: Path, words: list[dict], hook
     payoff = verdict.get("payoff_sec") if profile.get("payoff_zoom", True) else None
     if payoff is not None and not (0.5 <= float(payoff) <= info["duration"] - 1):
         payoff = None
+    moments = [float(payoff)] if payoff is not None else []
+    if info["has_audio"] and fx["punch_ins"]:
+        moments += loud_peaks(loudness_per_second(src), int(fx["punch_ins"]), moments)
     vf = layout_filter(info["width"], info["height"], mode, verdict.get("facecam_box"), verdict.get("subject_center_x"),
-                       track, float(payoff) if payoff is not None else None)
+                       track, moments or None)
     # optional branding: {"brand": {"logo": "data/brands/x.png", "handle": "kick.com/x"}} - round logo + handle
     # under the seam (stacked) or near the top (other layouts), on screen for the whole clip
     brand = profile.get("brand") or {}
@@ -217,9 +255,11 @@ def render_vertical(src: Path, out: Path, workdir: Path, words: list[dict], hook
     inputs = ["-i", str(src)]
     if logo and logo.exists():
         inputs += ["-i", str(logo)]
-        vf += f"[base];[1:v]scale=100:100,format=rgba[logo];[base][logo]overlay=36:{by}[v]"
-    else:
-        vf += "[v]"
+        vf += f"[base];[1:v]scale=100:100,format=rgba[logo];[base][logo]overlay=36:{by}"
+    if fx["progress_bar"]:  # slides in from the left: viewers stay to see it fill
+        vf += (f"[pre];color=c=0x{fx['bar_color']}:s={OW}x12:r=30[bar];"
+               f"[pre][bar]overlay=x='-w+w*t/{info['duration']:.2f}':y=0:shortest=1")
+    vf += "[v]"
     cmd = [FFMPEG, "-y", "-v", "error", *inputs, "-filter_complex", vf, "-map", "[v]"]
     if info["has_audio"]:
         cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]

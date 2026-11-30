@@ -96,6 +96,8 @@ religion/countries/people, politics, or reading donations only. Length 25-50 sec
 Return JSON: a list of {{"start": int, "end": int, "score": 0-10, "hook": "short Gulf Arabic on-screen hook, max 6 words",
 "title": "Arabic title", "caption": "Arabic caption, 1 line", "why": "English, max 12 words"}}.
 Describe only what the transcript really supports.
+Start each moment on its most gripping line, not on the build-up.
+{ai.HOOK_RULES}
 
 {text}"""
     resp = ai._gen(prompt, types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
@@ -171,10 +173,14 @@ def proofread(raw: Path, words: list[dict], work: Path) -> dict:
     prompt = f"""This is audio from an Arabic GTA 6 livestream. Below is a speech recognizer's word list (index, second, word).
 Listen and correct it. Return JSON: {{"words": {{"<index>": "<corrected word>", ...}} for ONLY the wrong words
 (use "" to delete a word that was not spoken; keep the streamer's own dialect, never translate),
-"hook": "Gulf Arabic on-screen hook, max 5 words, no punctuation, no English, only what is really said",
+"hook": "the best Gulf Arabic on-screen hook, no English", "alt_hooks": ["2 other hooks to test"],
+"start_index": index of the word where the clip should open so the first 2 seconds grab attention
+(skip greetings, filler and slow build-up; 0 if the opening is already strong),
 "title": "Arabic title", "caption": "one-line Arabic caption",
 "score": 0-10 how good this is as a standalone short, "why": "English, max 15 words",
 "unsafe": true if it has sexual content, slurs or insults to religion, nationality or people}}
+Return one JSON object, not a list.
+{ai.HOOK_RULES}
 
 {listing}"""
     audio = types.Part.from_bytes(data=mp3.read_bytes(), mime_type="audio/mp3")
@@ -239,11 +245,22 @@ def cmd_make(a) -> None:
             review_file.write_text(json.dumps(review, ensure_ascii=False, indent=1), encoding="utf-8")
         if isinstance(review, list):  # Gemini sometimes wraps the object in a list
             review = review[0]
+        if not (review.get("hook") and review.get("score") is not None):
+            review = {**proofread(raw, words, work), **{k: v for k, v in review.items() if v}}
+            review_file.write_text(json.dumps(review, ensure_ascii=False, indent=1), encoding="utf-8")
+        low = float(review.get("score") or 0) < float(profile.get("min_viral_score", 6))
+        if (low or review.get("unsafe")) and not a.force:
+            print(f"clip {i}: skipped (score {review.get('score')}, unsafe={review.get('unsafe')}) - --force to render")
+            continue
         fixes = review.get("words") or {}
-        words = [{**w, "word": str(fixes.get(str(n), w["word"])).strip()} for n, w in enumerate(words)]
+        fixed = words = [{**w, "word": str(fixes.get(str(n), w["word"])).strip()} for n, w in enumerate(words)]
         words = [w for w in words if w["word"].strip(" .،؟!")]
         # optional hand trim in picks.json ("trim_from"/"trim_to", seconds into raw.mp4) to drop a bad line
-        words = [w for w in words if p.get("trim_from", 0) <= w["start"] < p.get("trim_to", 1e9)]
+        opener = int(review.get("start_index") or 0)  # cold open on the strong line, if enough clip remains
+        begin = p.get("trim_from", 0)
+        if "trim_from" not in p and 0 < opener < len(fixed) and fixed[-1]["end"] - fixed[opener]["start"] >= 12:
+            begin = fixed[opener]["start"]
+        words = [w for w in words if begin <= w["start"] < p.get("trim_to", 1e9)]
         dur = render.probe(raw)["duration"]
         keep = speech_segments(words, dur)
         out_words, t = [], 0.0
@@ -256,7 +273,9 @@ def cmd_make(a) -> None:
         verdict = {"facecam_box": p.get("facecam") or profile.get("facecam_box"), "layout_hint": "stacked_facecam",
                    "subject_center_x": 470, "payoff_sec": None, "action_track": []}
         out = DATA_DIR / "ready_clips" / f"{a.slug}_{i}.mp4"
-        render.render_vertical(clip, out, work, out_words, review.get("hook") or p["hook"], verdict, profile)
+        # "layout" in picks.json overrides the profile, e.g. "speaker_crop" when the webcam is off in this moment
+        look = {**profile, "layout_mode": p.get("layout") or profile.get("layout_mode", "auto")}
+        render.render_vertical(clip, out, work, out_words, review.get("hook") or p["hook"], verdict, look)
         if out.stat().st_size > 28_000_000:  # stay under the 30 MB send limit
             tmp = work / "small.mp4"
             run([FFMPEG, "-y", "-v", "error", "-i", out, "-c:v", "libx264", "-crf", "23", "-maxrate", "5M",
@@ -284,7 +303,9 @@ def cmd_deliver(a) -> None:
         name = f"{n} - {title}.mp4"
         shutil.copy2(DATA_DIR / "ready_clips" / f"{a.slug}_{i}.mp4", dst / name)
         tags = r.get("tags") or default_tags
-        notes.append(f"{name}\n{r['title']}\n{r['caption']}\n{tags}\n")
+        alts = " | ".join(r.get("alt_hooks") or [])
+        extra = f"Other hooks to test: {alts}\n" if alts else ""
+        notes.append(f"{name}\n{r['title']}\n{r['caption']}\n{tags}\n{extra}")
     (dst / "captions.txt").write_text("\n".join(notes), encoding="utf-8-sig")
     print(dst, len(a.ids), "clips")
 
@@ -302,6 +323,7 @@ if __name__ == "__main__":
     s.add_argument("slug")
     s.add_argument("profile")
     s.add_argument("ids", type=int, nargs="+")
+    s.add_argument("--force", action="store_true", help="render low-score or flagged moments too")
     s.set_defaults(fn=cmd_make)
     s = sub.add_parser("deliver")
     s.add_argument("slug")

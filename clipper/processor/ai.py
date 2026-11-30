@@ -263,6 +263,15 @@ def score_clip(transcript: str, verdict: dict, profile: dict, platform: str, str
         return first, "gemini"
 
 
+# shared copywriting rules for every model that writes on-screen hooks and captions
+HOOK_RULES = """Copywriting rules (short-form best practice):
+- Hook: max 6 words, in the clip's language. Open a curiosity gap or promise the payoff (a surprising claim,
+  a question, "he did NOT expect this" energy) without revealing the ending. Concrete beats generic: name the
+  thing that happens. No emojis, hashtags or ending punctuation. Never claim anything the clip does not show.
+- Title: lead with the most searchable words (game, person), then the tension.
+- Caption: one punchy line, then a short question that invites comments."""
+
+
 def _score_prompt(transcript: str, verdict: dict, profile: dict, platform: str, streamer: str, learn: str) -> str:
     learn_block = f"\nWhat has actually performed on THIS page (real view counts - weigh this heavily):\n{learn}\n" if learn else ""
     if profile.get("campaign_rules"):
@@ -282,6 +291,7 @@ Judge the MOMENT (what happens + the reaction), not how much is said.
   7-8:  clear payoff a stranger understands: a funny fail, a glitch, a big reaction, a great line
   5-6:  mildly amusing but needs context, or the payoff is weak
   1-4:  normal gameplay, chatting, menus, nothing happens
+{HOOK_RULES}
 Return ONLY JSON:
 {{"viral_score": float,
   "top_banner_hook": "max 6 words, curiosity hook shown on screen for 3.5s, no emojis, no hashtags",
