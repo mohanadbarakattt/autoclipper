@@ -317,6 +317,49 @@ def assemble(src: Path, dst: Path, segs: list[list[float]]) -> None:
         x.unlink()
 
 
+def narrate(clip: Path, work: Path, length: float, profile: dict) -> tuple[Path, list[dict]]:
+    """Clips with little speech: a short synthetic narrator (edge-tts, free, no key) ducks the game audio.
+    Returns the clip with the narration mixed in and the narrator's words for the captions."""
+    import asyncio
+    import edge_tts
+
+    saved = work / "narr.json"
+    if saved.exists():
+        lines = json.loads(saved.read_text(encoding="utf-8"))
+    else:
+        d = watch(proxy(clip, work / "narr_proxy.mp4"), f"""This short gaming clip has almost no speech. Write 1-3 very
+short narrator lines in Gulf Arabic (max 7 words each) that tell a stranger what is happening and build suspense.
+Only what is really visible: never invent names, claims or events. "at" = second the line starts; leave at least
+1.5 s between lines, the last must start before {length - 3:.0f}s. The clip is {length:.0f} s long.
+Return one JSON object: {{"lines": [{{"at": 0.5, "text": "..."}}]}}""")
+        lines = [{"at": float(x["at"]), "text": str(x["text"]).strip()} for x in d.get("lines") or [] if x.get("text")]
+        saved.write_text(json.dumps(lines, ensure_ascii=False, indent=1), encoding="utf-8")
+    if not lines:
+        return clip, []
+    voice = (profile.get("effects") or {}).get("narrate_voice", "ar-SA-HamedNeural")
+    inputs, filters, words = [], [], []
+    for n, ln in enumerate(lines):
+        mp3 = work / f"narr{n}.mp3"
+        if not mp3.exists():
+            asyncio.run(edge_tts.Communicate(ln["text"], voice, rate="+6%").save(str(mp3)))
+        info = subprocess.run([FFMPEG, "-i", str(mp3)], capture_output=True, text=True, errors="ignore").stderr
+        h, m, sec = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info).groups()
+        dur = int(h) * 3600 + int(m) * 60 + float(sec)
+        inputs += ["-i", str(mp3)]
+        ms = int(ln["at"] * 1000)
+        filters.append(f"[{n + 1}:a]adelay={ms}|{ms},volume=1.7[n{n}]")
+        toks = ln["text"].split()
+        for k, t in enumerate(toks):
+            words.append({"word": t, "start": round(ln["at"] + dur * k / len(toks), 3),
+                          "end": round(ln["at"] + dur * (k + 1) / len(toks), 3), "speaker": "narr"})
+    mix = "".join(f"[n{n}]" for n in range(len(lines)))
+    graph = ";".join([*filters, f"[0:a]volume=0.5[g]", f"[g]{mix}amix=inputs={len(lines) + 1}:duration=first:normalize=0[a]"])
+    out = work / "clip_narr.mp4"
+    run([FFMPEG, "-y", "-v", "error", "-i", str(clip), *inputs, "-filter_complex", graph, "-map", "0:v", "-map", "[a]",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(out)], timeout=600)
+    return out, words
+
+
 def cached(path: Path, make):
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
@@ -361,6 +404,11 @@ def make_one(a, root: Path, profile: dict, p: dict) -> None:
     ok = edit.get("has_story") and score >= float(profile.get("min_viral_score", 6)) and not edit.get("unsafe")
     print(f"clip {i}: editor score {score:g}, story={edit.get('has_story')}, unsafe={edit.get('unsafe')} | "
           f"{edit.get('story')}")
+    sparse = len([w for w in words if w["word"].strip(" .،؟!")]) < 12
+    if not ok and not edit.get("unsafe") and sparse and score >= 3 and (profile.get("effects") or {}).get("narrate"):
+        ok = True  # quiet but watchable: a narrator can carry it, the review gate still decides
+        edit["has_story"] = True
+        print(f"clip {i}: little speech, trying with a narrator")
     if not ok and not a.force:
         print(f"clip {i}: skipped - {edit.get('why')}")
         return
@@ -396,6 +444,9 @@ def make_one(a, root: Path, profile: dict, p: dict) -> None:
         have = {"segs": segs, "words": said}
         saved.write_text(json.dumps(have, ensure_ascii=False, indent=1), encoding="utf-8")
     out_words = [w for w in have["words"] if w["word"].strip(" .،؟!")]
+    if (profile.get("effects") or {}).get("narrate") and len(out_words) < 12:
+        clip, said_n = narrate(clip, work, length, profile)
+        out_words = sorted(out_words + said_n, key=lambda w: w["start"])
 
     # 4. on screen: hook over the teaser, "a bit earlier", then the context line for the rest
     tease = teaser[0][1] - teaser[0][0] if teaser else 0.0
