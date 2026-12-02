@@ -92,13 +92,14 @@ last_model = ""
 _cooldown: dict[str, float] = {}
 
 
-def _gen(contents, config):
-    """Try each model in GEMINI_CHAIN (2 quick attempts each) until one answers."""
+def _gen(contents, config, chain: list[str] | None = None):
+    """Try each model in the chain (default GEMINI_CHAIN) until one answers."""
     global last_model
+    chain = chain or GEMINI_CHAIN
     err: Exception | None = None
     for rnd in range(3):  # if every model is busy, wait and go round again
-        for i, model in enumerate(GEMINI_CHAIN):
-            last = i == len(GEMINI_CHAIN) - 1
+        for i, model in enumerate(chain):
+            last = i == len(chain) - 1
             if not last and rnd == 0 and _cooldown.get(model, 0) > time.time():
                 continue  # was busy recently: don't wait on it again
             for attempt in range(2 if last else 1):  # busy primary -> straight to the next model
@@ -261,6 +262,35 @@ def score_clip(transcript: str, verdict: dict, profile: dict, platform: str, str
         else:
             log.warning("Claude final check failed (%s) - keeping Gemini's score", msg[:200])
         return first, "gemini"
+
+
+# dedicated speech-to-text model: word timings + speaker labels, far better than local Whisper on dialects
+TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gemini-3.5-transcribe")
+_LANG = {"ar": "ar-SA", "en": "en-US"}
+
+
+def transcribe_words(audio: Path, language: str | None = None) -> list[dict]:
+    """[{"word", "start", "end", "speaker"}] for an mp3 of at most 30 minutes, sorted by start."""
+    from google.genai import types
+    from .. import guard
+    kw: dict = {"word_timestamp": True, "diarization": True}
+    if language in _LANG:
+        kw["language_hints"] = types.LanguageHints(language_codes=[_LANG[language]])
+    part = types.Part.from_bytes(data=Path(audio).read_bytes(), mime_type="audio/mp3")
+    config = types.GenerateContentConfig(audio_transcription_config=types.AudioTranscriptionConfig(**kw))
+
+    def call():
+        guard.add("gemini")
+        return _gemini().models.generate_content(model=TRANSCRIBE_MODEL, contents=[part], config=config)
+
+    words = []
+    for p in _retry(call).candidates[0].content.parts or []:
+        t = p.audio_transcription
+        for w in (t.words if t else None) or []:
+            if w.word and w.word.strip():
+                a, b = (float(str(x or "0").rstrip("s")) for x in (w.start_offset, w.end_offset))
+                words.append({"word": w.word.strip(), "start": a, "end": max(b, a + 0.08), "speaker": t.speaker_label})
+    return sorted(words, key=lambda w: w["start"])
 
 
 # shared copywriting rules for every model that writes on-screen hooks and captions

@@ -21,6 +21,20 @@ EFFECTS = {"hook_pop": True, "word_pop": True, "progress_bar": True, "bar_color"
 
 
 def transcribe(path: Path, model_size: str = "small", language: str | None = None) -> tuple[list[dict], str]:
+    """Gemini's transcription model when a key is set (TRANSCRIBER=whisper turns it off), else local Whisper."""
+    if os.getenv("GEMINI_API_KEY") and os.getenv("TRANSCRIBER", "auto") != "whisper":
+        mp3 = Path(path).with_suffix(".stt.mp3")
+        try:
+            from . import ai
+            run([FFMPEG, "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "24000", "-b:a", "96k",
+                 str(mp3)], timeout=600)
+            words = ai.transcribe_words(mp3, language)
+            if words:
+                return words, " ".join(w["word"] for w in words)
+        except Exception as e:
+            log.warning("Gemini transcription failed (%s) - falling back to local Whisper", str(e)[:200])
+        finally:
+            mp3.unlink(missing_ok=True)
     from faster_whisper import WhisperModel
     if model_size not in _whisper:
         dev = os.getenv("WHISPER_DEVICE", "cpu")
@@ -48,6 +62,19 @@ def _esc(t: str) -> str:
     return t.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
+def caption_chunks(words: list[dict], size: int) -> list[list[dict]]:
+    """Group words for one caption line; never across a speaker change, a pause or a sentence end."""
+    chunks: list[list[dict]] = []
+    for w in words:
+        last = chunks[-1] if chunks else None
+        if (last and len(last) < size and w.get("speaker") == last[-1].get("speaker")
+                and w["start"] - last[-1]["end"] < 0.8 and not last[-1]["word"].endswith((".", "?", "!", "؟"))):
+            last.append(w)
+        else:
+            chunks.append([w])
+    return chunks
+
+
 def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float, fx: dict | None = None) -> str:
     fx = {**EFFECTS, **(fx or {})}
     pri, hi, out = cap["primary_color"], cap["highlight_color"], cap["outline_color"]
@@ -64,6 +91,7 @@ def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float
         # BorderStyle 3 = opaque box: black text on a white pill
         f"Style: Hook,{hk['font']},{hk['font_size']},&H00101010,&H00101010,{hk.get('box_color', '&H0000D4FF')},&H00FFFFFF,-1,0,0,0,100,100,0,0,3,22,0,8,90,90,{hk['margin_v']},-1",
         f"Style: Cta,{hk['font']},60,&H00101010,&H00101010,&H0000D4FF,&H0000D4FF,-1,0,0,0,100,100,0,0,3,20,0,2,90,90,330,-1",
+        f"Style: Context,{hk['font']},58,&H00FFFFFF,&H00FFFFFF,&H30101010,&H30101010,-1,0,0,0,100,100,0,0,3,16,0,8,90,90,{hk['margin_v']},-1",
         "Style: Brand,Arial,46,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,4,0,0,0,1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
@@ -74,20 +102,31 @@ def build_ass(words: list[dict], hook: str, cap: dict, hk: dict, duration: float
     if fx["cta"] and duration > 8:
         lines.append(f"Dialogue: 2,{_ts(duration - float(fx['cta_seconds']))},{_ts(duration + 1)},Cta,,0,0,0,,"
                      f"{{\\fad(150,0)}}{_esc(fx['cta'])}")
-    for i in range(0, len(words), wpl):
-        chunk = words[i : i + wpl]
+    # labels: [{"start", "end", "text"}] - a context line that tells a new viewer what is going on
+    for lb in fx.get("labels") or []:
+        lines.append(f"Dialogue: 1,{_ts(lb['start'])},{_ts(min(lb['end'], duration + 1))},Context,,0,0,0,,"
+                     f"{{\\fad(150,100)}}{_esc(lb['text'])}")
+    said: dict = {}
+    for w in words:
+        said[w.get("speaker")] = said.get(w.get("speaker"), 0) + 1
+    main = max(said, key=said.get) if said else None  # whoever talks most keeps the main colour
+    chunks = caption_chunks(words, wpl)
+    for n, chunk in enumerate(chunks):
+        base = pri if chunk[0].get("speaker") == main else cap.get("other_color", "&H00FFE45C")
+        after = chunks[n + 1][0]["start"] if n + 1 < len(chunks) else duration + 1
         for j, w in enumerate(chunk):
             start = w["start"]
             # hold the highlight until the next word starts so captions never flicker off
-            end = chunk[j + 1]["start"] if j + 1 < len(chunk) else (words[i + wpl]["start"] if i + wpl < len(words) and words[i + wpl]["start"] - w["end"] < 0.6 else w["end"] + 0.25)
+            end = chunk[j + 1]["start"] if j + 1 < len(chunk) else (after if after - w["end"] < 0.6 else w["end"] + 0.25)
             toks = []
             for k, ww in enumerate(chunk):
-                t = _esc(ww["word"].upper())
+                t = _esc(ww["word"].rstrip(".,،").upper())
                 grow = r"\t(0,80,\fscx122\fscy122)\t(80,170,\fscx112\fscy112)" if fx["word_pop"] else r"\fscx112\fscy112"
-                toks.append(f"{{\\c{hi}{grow}}}{t}{{\\c{pri}\\fscx100\\fscy100}}" if k == j else t)
+                toks.append(f"{{\\c{hi}{grow}}}{t}{{\\c{base}\\fscx100\\fscy100}}" if k == j else t)
             if rtl:  # colour tags split the line into runs that libass lays out left-to-right: flip them so
                 toks.reverse()  # the first Arabic word sits on the right and the highlight moves right-to-left
-            lines.append(f"Dialogue: 0,{_ts(start)},{_ts(max(end, start + 0.05))},Caption,,0,0,0,,{' '.join(toks)}")
+            lines.append(f"Dialogue: 0,{_ts(start)},{_ts(max(end, start + 0.05))},Caption,,0,0,0,,"
+                         f"{{\\c{base}}}{' '.join(toks)}")
     return "\n".join(lines) + "\n"
 
 

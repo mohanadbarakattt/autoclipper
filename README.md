@@ -173,7 +173,7 @@ Copy one to start a new niche; any key you leave out uses the default in `clippe
 | `max_posts_per_day` | Posts per day (presets: 6). Extra slots beyond `posting_times` are spread across `posting_window` |
 | `posting_times`, `posting_window`, `posting_timezone` | Peak slots (default 12:00 / 17:00 / 21:00 New York) and the window for extra slots (`11:00-23:30`) |
 | `max_queue_hours` | Keeps the queue fresh (default 48): once it's full, a clearly better clip takes the weakest waiting clip's slot |
-| `whisper_model` | `large-v3-turbo` (default, accurate) or `small` (faster on slow PCs) |
+| `whisper_model` | Local fallback only: with a Gemini key, captions come from `gemini-3.5-transcribe` (set `TRANSCRIBER=whisper` in `.env` to stay local). `large-v3-turbo` (default, accurate) or `small` (faster on slow PCs) |
 | `language` | `en`, `ar`, … or leave empty to auto-detect |
 | `follow_action`, `payoff_zoom` | Moving crop and punchline zoom on/off |
 
