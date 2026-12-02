@@ -201,7 +201,8 @@ _CLAUDE_PLAIN = ["--disallowedTools", "Bash,Edit,Write,Read,Glob,Grep,WebFetch,W
 _claude_lean_ok = True
 
 
-def claude_json(prompt: str, timeout: int = 240) -> dict:
+def claude_json(prompt: str, timeout: int = 240, workdir: str | None = None, tools: str = "") -> dict:
+    """workdir + tools="Read": Claude may open image files in that folder (frame sheets for video fallback)."""
     global _claude_lean_ok
     exe = claude_bin()
     if not exe:
@@ -211,13 +212,15 @@ def claude_json(prompt: str, timeout: int = 240) -> dict:
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)  # empty value would override the normal `claude` login
     from .. import guard
     guard.add("claude")
-    with tempfile.TemporaryDirectory() as cwd:  # empty dir: nothing for it to touch
+    with tempfile.TemporaryDirectory() as tmp:  # empty dir: nothing for it to touch
+        cwd = workdir or tmp
         def call(flags: list[str]):
             return subprocess.run([exe, "-p", "--output-format", "json", "--model", CLAUDE_MODEL, *flags],
                                   input=prompt, capture_output=True, text=True, encoding="utf-8",
                                   errors="replace", timeout=timeout, cwd=cwd, env=env)
 
-        p = call(_CLAUDE_LEAN if _claude_lean_ok else _CLAUDE_PLAIN)
+        lean = [(tools if prev == "--tools" else x) for prev, x in zip(["", *_CLAUDE_LEAN], _CLAUDE_LEAN)]
+        p = call(lean if _claude_lean_ok else _CLAUDE_PLAIN)
         if _claude_lean_ok and p.returncode != 0 and "unknown option" in (p.stderr or "").lower():
             log.warning("old Claude Code version: update it (claude update) to use far less of your plan per clip")
             _claude_lean_ok = False

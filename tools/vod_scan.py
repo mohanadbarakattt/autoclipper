@@ -218,12 +218,39 @@ def proxy(src: Path, dst: Path, width: int = 640) -> bytes:
 
 
 def watch(video: bytes, prompt: str) -> dict:
+    """Gemini watches the video; if every Gemini model is out of quota, Claude (subscription) reads frame sheets."""
     from google.genai import types
-    part = types.Part.from_bytes(data=video, mime_type="video/mp4")
-    resp = ai._gen([part, prompt], types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
-                   EDITORS)
-    d = json.loads(resp.text)
-    return {**(d[0] if isinstance(d, list) else d), "model": ai.last_model}
+    try:
+        part = types.Part.from_bytes(data=video, mime_type="video/mp4")
+        resp = ai._gen([part, prompt], types.GenerateContentConfig(response_mime_type="application/json",
+                                                                   temperature=0.2), EDITORS)
+        d = json.loads(resp.text)
+        return {**(d[0] if isinstance(d, list) else d), "model": ai.last_model}
+    except Exception as e:
+        if not ai.claude_bin() or os.getenv("WATCH_FALLBACK", "claude") != "claude":
+            raise
+        print(f"   Gemini unavailable ({str(e)[:60]}), Claude reads frames instead")
+        return watch_claude(video, prompt)
+
+
+def watch_claude(video: bytes, prompt: str) -> dict:
+    """Same questions, answered from numbered frame sheets (no audio: the transcript in the prompt covers speech)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "v.mp4").write_bytes(video)
+        dur = render.probe(td / "v.mp4")["duration"]
+        step = max(1.5, dur / 48)
+        run([FFMPEG, "-y", "-v", "error", "-i", td / "v.mp4", "-vf",
+             f"fps=1/{step:.3f},scale=400:-2,tile=4x4", str(td / "sheet%d.jpg")], timeout=300)
+        sheets = sorted(td.glob("sheet*.jpg"))
+        note = (f"The video cannot be played, so you get {len(sheets)} image file(s) in the current folder: "
+                + ", ".join(x.name for x in sheets) + f". Read each one. Each sheet is a 4x4 grid of frames, read left to "
+                f"right, top to bottom, one frame every {step:.2f} s; sheet1 starts at 0 s, each later sheet continues "
+                f"after the previous (16 frames per sheet). The video is {dur:.0f} s long. Treat frame times as seconds "
+                "in the video. You cannot hear audio: rely on the transcript where given, never guess unheard speech." + chr(10) * 2)
+        d = ai.claude_json(note + prompt, timeout=600, workdir=str(td), tools="Read")
+    return {**d, "model": "claude-frames"}
 
 
 def story_edit(video: bytes, words: list[dict], profile: dict, pick: dict, first: float) -> dict:
@@ -507,7 +534,7 @@ def cmd_deliver(a) -> None:
         if not r or not (r.get("passed") or a.force):
             print(f"clip {i}: not delivered (no passing review; --force to send anyway)")
             continue
-        n = len(notes) + 1
+        n = len(list(dst.glob('*.mp4'))) + 1  # same-day deliveries keep numbering on
         title = re.sub(r"[^\w ]", "", r["hook"]).strip()
         name = f"{n} - {title}.mp4"
         shutil.copy2(DATA_DIR / "ready_clips" / f"{a.slug}_{i}.mp4", dst / name)
